@@ -10,7 +10,10 @@ local wormhole = require("wormhole")
 
 -- Terminal toggle
 local function terminal()
-    local app = hs.application.find("alacritty")
+    -- Wormhole's server returns the terminal it currently opens projects in.
+    local _, name = hs.http.get(wormhole.host .. "/terminal")
+    local isRex = name == "rex"
+    local app = hs.application.get(isRex and "com.superlogical.rex" or "org.alacritty")
     if app then
         if app:isFrontmost() then
             app:hide()
@@ -18,7 +21,7 @@ local function terminal()
             app:activate()
         end
     else
-        hs.application.launchOrFocus("/Applications/Alacritty.app")
+        hs.application.launchOrFocus(isRex and "/Applications/Rex.app" or "/Applications/Alacritty.app")
     end
 end
 
