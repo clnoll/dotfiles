@@ -15,7 +15,7 @@
         "editor.insertSpaces": true,
         "editor.detectIndentation": false
     },
-    "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+    "python.defaultInterpreterPath": "/Users/catherine/.local/bin/python3.11",
     "python.analysis.typeCheckingMode": "basic",
     "python.analysis.diagnosticMode": "workspace",
     "rust-analyzer.inlayHints.typeHints.enable": false,
@@ -59,6 +59,7 @@
     "go.toolsManagement.autoUpdate": true,
     "workbench.activityBar.location": "hidden",
     "workbench.secondarySideBar.defaultVisibility": "hidden",
+    "chat.disableAIFeatures": true,
     "editor.inlineSuggest.edits.showCollapsed": true,
     "editor.inlineSuggest.showToolbar": "never",
     "cursorpyright.analysis.typeCheckingMode": "basic",
@@ -69,11 +70,13 @@
         "python"
     ],
     "ruff.path": [
+        "${workspaceFolder}/.venv/bin/ruff",
         "/Users/catherine/.local/bin/ruff"
     ],
     // Files opened from outside the window's workspace folder (e.g. a wormhole link into another
     // worktree) don't get the project's pyproject.toml, so ruff falls back to these editor
     // settings. Keep project config first, and make the fallback match the dagster repos (100).
     "ruff.configurationPreference": "filesystemFirst",
-    "ruff.lineLength": 100
+    "ruff.lineLength": 100,
+    "security.workspace.trust.untrustedFiles": "open"
 }

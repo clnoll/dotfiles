@@ -119,6 +119,7 @@ alias hubc='open https://github.counsyl.com/dev/website/commit/$(git rev-list -n
 
 alias gitk-all='gitk --all --simplify-by-decoration'
 alias g='grep'
+alias gitu='delta --gitu'
 alias gless='grep --color=always | less -R'
 alias grep='grep --color=auto'
 alias h='head'

@@ -15,9 +15,9 @@
     editor = code -g --wait
 
 [pager]
-    diff = delta --gitu --pager
-    show = delta --gitu --pager
-    log = delta --gitu --pager
+    diff = delta --tui
+    show = delta --tui
+    log = delta --tui
 
 [interactive]
     diffFilter = delta --color-only
@@ -30,7 +30,7 @@
 
 [delta]
     # color-only = true
-    features = "Catppuccin Mocha"
+    features = tui "Catppuccin Mocha" comments-collared-trogon
     color-moved = true
     # side-by-side = true
     navigate = true
@@ -50,6 +50,32 @@
     # if present. Also avoids reading the $HOME/.gitconfig or
     # $XDG_CONFIG_HOME/git/config files if GIT_CONFIG_GLOBAL is set,
     # per https://git-scm.com/docs/git#Documentation/git.txt-codeGITCONFIGGLOBALcode
+
+[delta "tui"]
+    bind = comment-editor.comment-submit-and-message alt+enter
+    feature-key = keep-plus-minus-markers C
+    feature-key = line-numbers L
+    feature-key = difftastic *
+    feature-key = side-by-side S
+    start-folded = true
+    markdown-renderer-command = mdcat
+    markdown-renderer-command = --paging=never
+    markdown-renderer-command = --ansi
+    markdown-renderer-command = --hard-breaks
+    markdown-renderer-command = --dark
+
+[delta "comments-collared-trogon"]
+    comment-style = normal "#1a2530"
+    comment-author-style = bold "#88c0d0"
+    comment-timestamp-style = italic "#999999"
+    comment-count-style = bold "#88c0d0"
+    comment-decoration-style = "#2b5f80" box
+    comment-link-style = ul "#88c0d0"
+    comment-pending-style = normal "#0e3b45"
+    comment-submitted-style = normal "#16402a"
+    comment-pulse-style = bold "#b48ead"
+
+
 [init]
 	defaultBranch = main
 
