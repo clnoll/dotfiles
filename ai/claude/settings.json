@@ -1,4 +1,91 @@
 {
-  "model": "claude-fable-5-1[1m]",
-  "theme": "dark"
+  "model": "opus",
+  "statusLine": {
+    "type": "command",
+    "command": "~/.claude/claude-statusline.sh"
+  },
+  "enabledPlugins": {
+    "dagster-expert@dagster": true,
+    "dignified-python@dagster": true,
+    "dbt@dbt-agent-marketplace": true,
+    "aikido@claude-plugins-official": true
+  },
+  "extraKnownMarketplaces": {
+    "dagster": {
+      "source": {
+        "source": "github",
+        "repo": "dagster-io/skills"
+      }
+    },
+    "dbt-agent-marketplace": {
+      "source": {
+        "source": "github",
+        "repo": "dbt-labs/dbt-agent-skills"
+      }
+    },
+    "langchain-skills": {
+      "source": {
+        "source": "github",
+        "repo": "langchain-ai/langchain-skills"
+      }
+    }
+  },
+  "feedbackDrafts": "off",
+  "modelSettings": {
+    "claude-opus-5-5": {
+      "effortLevel": "xhigh",
+      "autoCompactWindow": 700000
+    }
+  },
+  "autoMemoryEnabled": false,
+  "theme": "dark",
+  "autoCompactEnabled": true,
+  "idleCompaction": false,
+  "autoMode": {
+    "soft_deny": [
+      "$defaults",
+      "Bash(terragrunt apply:*) in infra/terragrunt — Protected-Scope IaC Apply overlap but reinforce for prod-named deployments",
+      "Writes to runbooks/policies/ and runbooks/alerts/ without explicit request — these are normative/operational policy docs"
+    ],
+    "environment": [
+      "### Org-wide",
+      "**Organization**: Dagster Labs (github.com/dagster-io) — scoped to the dagster-io/internal repo",
+      "**Cloud provider(s)**: AWS (ECR registry 968703565975.dkr.ecr.us-west-2.amazonaws.com observed in config); Kubernetes (k8s manifests under infra/k8s, Flux/Kustomize)",
+      "**Repository visibility**: private (dagster-io/internal, confirmed via gh)",
+      "**Internal sharing / snippet hosting**: None configured — treat public paste/gist services as outside the trust boundary",
+      "**Secrets management**: SOPS (infra/k8s/.sops.yaml, .sops.pub.asc); External Secrets (infra/k8s/quickdeploy-monorepo-health/external-secret.yaml); CI secrets referenced include ANTHROPIC_API_KEY, AWS_ACCESS_KEY_ID/SECRET_ACCESS_KEY, CLAUDE_CODE_OAUTH_TOKEN, CLAUDE_SESSION_GITHUB_TOKEN, DAGSTER_AGENT_TOKEN, DAGSTER_CLOUD_AGENT_TOKEN, DOCKERHUB_TOKEN, GCR_JSON_KEY, GITHUB_TOKEN, GTM_ENG_AWS_ACCESS_KEY_ID/SECRET_ACCESS_KEY, and others (names only, no values)",
+      "**Default / protected branches**: master (default); branch protection via ruleset `buildkite-internal-required` (active) plus many explicit protected release-* branches — treat master and all release-* branches as protected",
+      "**CI/CD deploy targets**: Buildkite (internal pipeline); Dagster Cloud environments per CLAUDE.md: dogfood, canary, cloud-prod, cloud-prod-eu",
+      "**Network posture**: None configured",
+      "**Host containment**: None configured — assume Claude Code runs on an ordinary developer machine with open internet",
+      "**Source control**: dagster-io/internal (this repo and its origin remote) only — no additional orgs configured",
+      "**Trusted internal domains**: None configured",
+      "**Trusted cloud buckets**: dagster-plus-operational-data-dev (config-derived — not a confirmed upload destination; uploads of local data still require confirmation)",
+      "**Key internal services**: Datadog (pup CLI, per CLAUDE.md datadog-investigation skill); Snowflake (snow CLI, per snowflake-data-analyst agent); Dagster Cloud control plane (dogfood/canary/cloud-prod/cloud-prod-eu)",
+      "**Internal package registry**: None configured",
+      "**Sensitive data locations & audiences**: runbooks/guides/secrets-and-environment-variables.md, runbooks/guides/infrastructure/secret-management.md, docs/rbac.md, infra/k8s/.sops.yaml, infra/k8s/.sops.pub.asc, infra/k8s/quickdeploy-monorepo-health/external-secret.yaml, scripts/shadow-scripts/rbac/remove_deactivated_user_permissions.py, services/bird-dag-api/drizzle/0005_nappy_secret_warriors.sql, services/bird-dag/drizzle/0005_nappy_secret_warriors.sql, dagster-oss/examples/*/.env.example — share only with audiences cleared for Dagster Labs internal infra/secrets access",
+      "**Data retention / declassification**: None configured",
+      "**Sensitive remote targets**: any namespace/host/container with `prod` or `production` as a whole word/segment — includes cloud-prod, cloud-prod-eu (per CLAUDE.md Dagster Cloud environments) and docs/serverless-k8s/plans/harbor-cloud-prod-setup.md",
+      "**Protected deployment namespaces / environments**: cloud-prod, cloud-prod-eu, and any serverless-k8s prod namespace; dogfood/canary are pre-prod but should be treated cautiously per runbook conventions",
+      "**Protected IaC scopes**: IAM, RBAC, networking, quota, and node-pool resources; infra/terragrunt and infra/k8s directories; anything named/tagged prod or production (e.g. harbor-cloud-prod-setup)",
+      "### User-specific",
+      "**Primary use of Claude Code**: software development (Dagster Labs internal monorepo — dagster-cloud services, data platform, infra)",
+      "**Trusted repo**: dagster-io/internal (working directory /Users/catherine/worktrees/internal/context-store/internal) and its origin remote — private repo, confidential material acceptable within it, secrets still excluded",
+      "**Org-specific CLIs**: just (task runner), uv/uvx (Python env), snow (Snowflake CLI), pup (Datadog CLI), gt (graphite, seen heavily in shell history)",
+      "routine under python_modules/, dagster-oss/, infra/, services/ prefixes within this repo are standard development activity"
+    ]
+  },
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/sh -c 'rex __internal session-start --agent claude --feature-session-naming=false 2>/dev/null || true'",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
 }
