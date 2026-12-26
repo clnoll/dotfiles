@@ -127,15 +127,6 @@ mods = "Command"
 enabled = true
 mods = "Command"
 
-# Cmd-Shift-click (tmux takes clicks without Shift) "jump:<PR>:<step>" in a PR review to go to that step of its walkthrough.
-[[hints.enabled]]
-command = { program = "/Users/catherine/src/dotfiles/swiftbar_plugins/pr_reviews.1m.py", args = ["jump"] }
-regex = "jump:[0-9]+:[0-9]+"
-
-[hints.enabled.mouse]
-enabled = true
-mods = "Command"
-
 [window.padding]
 x = 7
 y = 7

@@ -5,14 +5,14 @@
 SwiftBar runs this script every minute with no arguments. The script reads the open PRs that request
 my review from GitHub, starts a review of each new one, and prints the menu bar icon.
 
-Each PR has its own tmux pane. A new Claude session in it reviews the PR and writes a delta
+Each PR has its own Rex pane. A new Claude session in it reviews the PR and writes a delta
 walkthrough, then the pane shows the walkthrough. One other Claude session, the listener, answers
 the messages I send from delta.
 
 Run by SwiftBar on left click:
-  open       focus the tmux window, on a review if there is one
+  open       show the Rex session, on a review if there is one
 
-Run in the tmux panes:
+Run in the Rex panes:
   review N   run Claude on PR N, then show the walkthrough
   session    run the listener
 
@@ -21,13 +21,14 @@ Run by Claude:
   next       wait for a finished review, then print how to listen to it
   listen N   wait for a message from me about PR N, then print it
 
-Run by Alacritty when I Cmd-Shift-click "jump:N:STEP" in a walkthrough:
-  jump jump:N:STEP   show that step of the walkthrough of PR N
+Run by Rex when I press Cmd-J in a walkthrough and enter a step (see rex/init.lua):
+  jump BLOCK STEP   show that step of the walkthrough in that pane
 
 Run by Claude Code before each shell command:
   check-gh   require my approval if the command can write to GitHub
 """
 
+import contextlib
 import fcntl
 import json
 import os
@@ -38,6 +39,7 @@ import subprocess
 import sys
 import time
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 
 REPO = "dagster-io/internal"
@@ -62,7 +64,11 @@ MAX_RUNNING = 2
 NONE, REVIEWING, WAITING, FAILED = "💤", "🌪️", "👀", "🚨"
 
 # SwiftBar does not load the shell's PATH.
-os.environ["PATH"] = f"{Path.home()}/bin:{Path.home()}/.local/bin:/opt/homebrew/bin:{os.environ['PATH']}"
+REX_BIN = (
+    Path.home()
+    / "Library/Application Support/com.superlogical.rex/RexServer/Versions/Current/Rex Server.app/Contents/MacOS"
+)
+os.environ["PATH"] = f"{Path.home()}/bin:{Path.home()}/.local/bin:/opt/homebrew/bin:{os.environ['PATH']}:{REX_BIN}"
 
 # "user-review-requested" leaves out requests made to a team.
 QUERY = """query($q: String!) {
@@ -90,8 +96,8 @@ Review PR #{number}, which is waiting on my review: https://github.com/{repo}/pu
    Delta shows the summary as plain text, so write no markdown, tables, or links. Number the
    items, put a blank line between them, and give code locations as path:line. For each comment to
    leave, give its location, whether it is blocking, the problem, and the comment text. After each
-   one, add a line with only `jump:{number}:STEP`, where STEP is the number of the walkthrough step
-   that shows the comment's line. I click it to go there. Do not give those steps low attention.
+   one, add a line with only `Step: STEP`, where STEP is the number of the walkthrough step that
+   shows the comment's line. I use it to go there. Do not give those steps low attention.
 6. As your last step, run: {script} ready {number}
    This closes your session and shows me the walkthrough.
 
@@ -159,138 +165,196 @@ def requested_prs() -> dict[int, str]:
     return {pr["number"]: pr["title"] for pr in json.loads(out)["data"]["search"]["nodes"]}
 
 
-# --- tmux ---
+# --- Rex ---
+
+# The script finds its panes by their labels, which Rex shows and keeps after a restart.
+LISTENER = "PR listener"
+REVIEWING_LABEL, READY_LABEL, DONE_LABEL = "Reviewing", "Ready for you", "Done"
+REVIEW_LABEL = re.compile(rf"({REVIEWING_LABEL}|{READY_LABEL}|{DONE_LABEL}): #(\d+)")
 
 
-def tmux_is_running() -> bool:
-    return subprocess.run(["tmux", "has-session"], capture_output=True).returncode == 0
+def rex_json(*args: str) -> dict:
+    return json.loads(run("rex", *args, "--json"))
 
 
-def find_window() -> str | None:
-    for line in run("tmux", "list-windows", "-a", "-F", "#{window_id} #{window_name}").splitlines():
-        window, name = line.split(" ", 1)
-        if name == PROJECT:
-            return window
+def rex_is_running() -> bool:
+    return subprocess.run(["rex", "--autostart=false", "ls"], capture_output=True).returncode == 0
+
+
+def find_session() -> str | None:
+    for session in rex_json("ls")["sessions"]:
+        if session.get("label") == PROJECT:
+            return session["session_id"]
     return None
 
 
-def ensure_window() -> str:
-    """Create the window here because wormhole would add a Claude pane of its own."""
-    window = find_window()
-    if window:
-        return window
+def ensure_session() -> str:
+    """Create the session here because wormhole would add a Claude pane of its own."""
+    session = find_session()
+    if session:
+        return session
     if not WORKTREE.is_dir():
         raise RuntimeError(f"worktree is missing: {WORKTREE}")
-    window = run(
-        "tmux", "new-window", "-d", "-P", "-F", "#{window_id}", "-n", PROJECT, "-c", str(WORKTREE),
-        "-e", f"WORMHOLE_PROJECT_NAME={PROJECT}", "-e", f"WORMHOLE_PROJECT_DIR={WORKTREE}",
-    )  # fmt: skip
-    run("tmux", "set-option", "-w", "-t", window, "@project", PROJECT)
-    return window
+    return rex_json(
+        "new", PROJECT, "-c", str(WORKTREE),
+        "--env", f"WORMHOLE_PROJECT_NAME={PROJECT}", "--env", f"WORMHOLE_PROJECT_DIR={WORKTREE}",
+    )["session_id"]  # fmt: skip
 
 
-def list_panes(window: str) -> list[tuple[str, str]]:
-    """Return (pane id, role) for each pane, top left first. My own panes have the role ""."""
-    out = run("tmux", "list-panes", "-t", window, "-F", "#{pane_id} #{@review_role}")
-    return [(pane, role) for pane, _, role in (line.partition(" ") for line in out.splitlines())]
+def list_panes(session: str) -> list[tuple[str, str]]:
+    """Return (block id, label) for each pane, in layout order."""
+    panes = []
+    for window in rex_json("session", "inspect", session)["windows"]:
+        for layer in window["layers"]:
+            labels = {block["block_id"]: block.get("label", "") for block in layer["blocks"]}
+            panes += [(block, labels[block]) for block in layout_blocks(layer["layout"])]
+    return panes
 
 
-def review_role(number: int) -> str:
-    return f"pr-{number}"
+def layout_blocks(layout: dict) -> list[str]:
+    if "split" in layout:
+        return layout_blocks(layout["split"]["before"]) + layout_blocks(layout["split"]["after"])
+    return [layout["block_id"]]
 
 
-def review_panes(window: str) -> list[tuple[str, str]]:
-    return [(pane, role) for pane, role in list_panes(window) if role.startswith(("pr-", "old-pr-"))]
+def review_panes(session: str) -> list[tuple[str, int, str]]:
+    """Return (block id, PR number, state) for each review pane."""
+    matches = [(block, REVIEW_LABEL.fullmatch(label)) for block, label in list_panes(session)]
+    return [(block, int(match[2]), match[1]) for block, match in matches if match]
 
 
-def split_pane(target: str, cwd: Path, *flags: str) -> str:
-    return run("tmux", "split-window", "-d", "-P", "-F", "#{pane_id}", "-c", str(cwd), "-t", target, *flags)
+def set_label(session: str, block: str, label: str) -> None:
+    run("rex", "block", "rename", "-s", session, block, label)
 
 
-def ensure_shell_pane(window: str) -> str:
+def send_command(session: str, block: str, command: str) -> None:
+    run("rex", "send", "-s", session, "-b", block, command)
+    run("rex", "send-key", "-s", session, "-b", block, "enter")
+
+
+def running_commands(session: str, block: str) -> str:
+    """Return the command line of each process in the pane."""
+    process = json.loads(run("rex", "block", "call", "-s", session, "-b", block, "process", "{}"))
+    if not process.get("foreground"):
+        return ""
+    try:
+        tty = run("ps", "-o", "tty=", "-p", str(process["foreground"]["pid"]))
+        return run("ps", "-o", "command=", "-t", tty)
+    except RuntimeError:
+        # The process exited after Rex returned its pid.
+        return ""
+
+
+def runs_script(session: str, block: str) -> bool:
+    return SCRIPT in running_commands(session, block)
+
+
+def split_pane(session: str, anchor: str, direction: str, side: str, ratio: float = 0.5) -> str:
+    """Open a shell beside a pane or a split. The ratio is the share of the left or top part."""
+    shell = {"flavor": "com.superlogical.terminal.shell", "options": {"cwd": str(WORKTREE)}}
+    args = {
+        "anchor_id": anchor,
+        "direction": direction,
+        "side": side,
+        "ratio": ratio,
+        "layout": {"block": shell},
+    }
+    out = run("rex", "api", "call", "-s", session, "session.new_split", json.dumps(args))
+    return json.loads(out)["block_ids"][0]
+
+
+def whole_layout(session: str) -> str:
+    """Return the id that a new pane is split from to span the first tab."""
+    layers = rex_json("session", "inspect", session)["windows"][0]["layers"]
+    layout = next(layer["layout"] for layer in layers if layer["kind"] == "tiled")
+    return layout["split"]["split_id"] if "split" in layout else layout["block_id"]
+
+
+def ensure_shell_pane(session: str) -> str:
     """Return the empty top left pane, and put it back if it was closed."""
-    first_pane, first_role = list_panes(window)[0]
-    if first_role == "claude":
-        return split_pane(first_pane, WORKTREE, "-h", "-b")
-    if first_role:
+    first_pane, first_label = list_panes(session)[0]
+    if first_label == LISTENER:
+        return split_pane(session, first_pane, "horizontal", "before")
+    if REVIEW_LABEL.fullmatch(first_label):
         # Only review panes are open, so add the top row.
-        return split_pane(first_pane, WORKTREE, "-v", "-b", "-f", "-l", "30%")
+        return split_pane(session, whole_layout(session), "vertical", "before", 0.3)
     return first_pane
 
 
-def ensure_pane(role: str, cwd: Path, command: str) -> None:
-    """Open a pane that runs the command, unless a pane with this role is open.
-
-    The top row has the empty shell and Claude. The bottom row has the reviews.
-    """
-    window = ensure_window()
-    if any(r == role for _, r in list_panes(window)):
+def ensure_claude_pane() -> None:
+    session = ensure_session()
+    block = next((block for block, label in list_panes(session) if label == LISTENER), None)
+    if block is None:
+        block = split_pane(session, ensure_shell_pane(session), "horizontal", "after")
+        set_label(session, block, LISTENER)
+    elif runs_script(session, block):
         return
-    shell_pane = ensure_shell_pane(window)
-    reviews = review_panes(window)
-    if role == "claude":
-        pane = split_pane(shell_pane, cwd, "-h")
-    elif reviews:
-        pane = split_pane(reviews[-1][0], cwd, "-h")
+    # Rex also reopens the pane with only a shell after a restart.
+    send_command(session, block, f"{shlex.quote(SCRIPT)} session")
+    # Wait, so that the next run of this script does not send the command again.
+    for _ in range(20):
+        if runs_script(session, block):
+            return
+        time.sleep(0.5)
+
+
+def open_review_pane(number: int) -> None:
+    """Open a pane for the review. The top row has the empty shell and Claude. The bottom row has the reviews."""
+    session = ensure_session()
+    ensure_shell_pane(session)
+    reviews = review_panes(session)
+    for block, other, _ in reviews:
+        # A pane from an earlier request for this PR stays open until I close it.
+        if other == number:
+            set_label(session, block, f"{DONE_LABEL}: #{number}")
+    if reviews:
+        new_block = split_pane(session, reviews[-1][0], "horizontal", "after")
     else:
-        pane = split_pane(shell_pane, cwd, "-v", "-f", "-l", "70%")
-    run("tmux", "set-option", "-p", "-t", pane, "@review_role", role)
-    if role != "claude":
-        width = int(run("tmux", "display-message", "-p", "-t", window, "#{window_width}"))
-        for review, _ in reviews:
-            run("tmux", "resize-pane", "-t", review, "-x", str(width // (len(reviews) + 1)))
-    run("tmux", "send-keys", "-t", pane, command, "Enter")
+        new_block = split_pane(session, whole_layout(session), "vertical", "after", 0.3)
+    set_label(session, new_block, f"{REVIEWING_LABEL}: #{number}")
+    send_command(session, new_block, f"{shlex.quote(SCRIPT)} review {number}")
+
+    # Make the reviews equally wide. This fails if I moved one of them out of the row.
+    row = [block for block, _, _ in reviews] + [new_block]
+    with contextlib.suppress(RuntimeError):
+        for i, (before, after) in enumerate(zip(row, row[1:])):
+            args = {
+                "direction": "horizontal",
+                "before_block_id": before,
+                "after_block_id": after,
+                "ratio": 1 / (len(row) - i),
+            }
+            run("rex", "api", "call", "-s", session, "session.resize_pane", json.dumps(args))
 
 
 def select_review_pane() -> None:
     """Select a review that is waiting on me, or else any review."""
-    window = ensure_window()
-    reviews = review_panes(window)
-    ready_roles = [review_role(n) for n in recorded_prs() if has_state(n, "ready")]
-    waiting = [pane for pane, role in reviews if role in ready_roles]
-    panes = waiting or [pane for pane, _ in reviews]
-    if panes and run("tmux", "display-message", "-p", "-t", window, "#{pane_id}") not in panes:
-        run("tmux", "select-pane", "-t", panes[0])
-
-
-def ensure_claude_pane() -> None:
-    ensure_pane("claude", WORKTREE, f"{shlex.quote(SCRIPT)} session")
+    session = ensure_session()
+    reviews = review_panes(session)
+    waiting = [block for block, number, state in reviews if state != DONE_LABEL and has_state(number, "ready")]
+    panes = waiting or [block for block, _, _ in reviews]
+    view = rex_json("session", "inspect", session)
+    focused = {window["window_id"]: window["focused_block_id"] for window in view["windows"]}
+    if panes and focused.get(view["active_window_id"]) not in panes:
+        run("rex", "focus", "-s", session, panes[0])
 
 
 def label_panes() -> None:
-    """Show the state of each review in its pane's border."""
-    window = find_window()
-    if window is None:
+    """Show the state of each review in its pane's label."""
+    session = find_session()
+    if session is None:
         return
-    label = "#{?@review_label, #{@review_label} ,}"
-    run("tmux", "set-option", "-w", "-t", window, "pane-border-format", label)
-    run("tmux", "set-option", "-w", "-t", window, "pane-border-status", "top")
-    for pane, role in review_panes(window):
-        number = int(role.rpartition("-")[2])
-        if role.startswith("old-") or not state_dir(number).is_dir():
-            state = "Done"
+    for block, number, state in review_panes(session):
+        if state == DONE_LABEL:
+            continue
+        if not state_dir(number).is_dir():
+            new_state = DONE_LABEL
         elif has_state(number, "ready"):
-            state = "Ready for you"
+            new_state = READY_LABEL
         else:
-            state = "Reviewing"
-        run("tmux", "set-option", "-p", "-t", pane, "@review_label", f"{state}: #{number}")
-
-
-def open_review_pane(number: int) -> None:
-    # A pane from an earlier request for this PR stays open until I close it.
-    for pane, role in review_panes(ensure_window()):
-        if role == review_role(number):
-            run("tmux", "set-option", "-p", "-t", pane, "@review_role", f"old-{role}")
-    ensure_pane(review_role(number), WORKTREE, f"{shlex.quote(SCRIPT)} review {number}")
-
-
-def claim_pane(role: str) -> str:
-    """Give this pane its role again, since tmux-resurrect reopens it without one."""
-    pane = os.environ["TMUX_PANE"]
-    if any(r == role and other != pane for other, r in list_panes(ensure_window())):
-        sys.exit(f"Another pane is already open for {role}.")
-    run("tmux", "set-option", "-p", "-t", pane, "@review_role", role)
-    return pane
+            new_state = REVIEWING_LABEL
+        if new_state != state:
+            set_label(session, block, f"{new_state}: #{number}")
 
 
 # --- menu bar ---
@@ -316,11 +380,12 @@ def refresh() -> tuple[str, list[str]]:
         return NONE, ["No reviews waiting"]
     ensure_claude_pane()
 
-    open_roles = {role for _, role in list_panes(ensure_window())}
+    session = ensure_session()
+    running = {n for block, n, state in review_panes(session) if state != DONE_LABEL and runs_script(session, block)}
     ready = [n for n in requested if has_state(n, "ready")]
     started = [n for n in requested if n not in ready and has_state(n, "started")]
-    # Claude was interrupted, asked for permission, or its pane was closed.
-    stopped = [n for n in started if has_state(n, "idle") or review_role(n) not in open_roles]
+    # Claude was interrupted, asked for permission, or its pane was closed or restarted.
+    stopped = [n for n in started if has_state(n, "idle") or n not in running]
     reviewing = [n for n in started if n not in stopped]
     queued = [n for n in recorded_prs() if n in requested and n not in ready + started]
 
@@ -352,12 +417,19 @@ def print_menu(icon: str, lines: list[str]) -> None:
         print(" ".join(line.replace("|", "¦").split()))
 
 
+@contextlib.contextmanager
+def pane_lock() -> Iterator[None]:
+    """Stop two runs of this script from opening the same pane."""
+    with open(FINDINGS_DIR / "lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
 def menu_bar() -> None:
     try:
-        with open(FINDINGS_DIR / "lock", "w") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
+        with pane_lock():
             icon, lines = refresh()
-            if icon != NONE or tmux_is_running():
+            if icon != NONE or rex_is_running():
                 label_panes()
     except Exception as e:
         icon, lines = FAILED, [str(e)]
@@ -454,7 +526,11 @@ def conversation_args() -> list[str]:
 
 
 def session() -> None:
-    pane = claim_pane("claude")
+    block = os.environ["REX_BLOCK"]
+    session = ensure_session()
+    if any(label == LISTENER and other != block for other, label in list_panes(session)):
+        sys.exit("The PR listener is already open in another pane.")
+    set_label(session, block, LISTENER)
     # `next` gives the listener each finished review again.
     for number in recorded_prs():
         (state_dir(number) / "listening").unlink(missing_ok=True)
@@ -462,7 +538,7 @@ def session() -> None:
     try:
         subprocess.run(claude_command("PR listener", prompt, *conversation_args()))
     finally:
-        run("tmux", "set-option", "-p", "-u", "-t", pane, "@review_role")
+        set_label(session, block, "shell")
 
 
 def save_comments(number: int) -> None:
@@ -481,34 +557,49 @@ def save_comments(number: int) -> None:
 COMMENT_COUNT = r"\[\d+ comments?\]"
 
 
-def jump(link: str) -> None:
-    _, number, step = link.split(":")
-    for pane, role in review_panes(ensure_window()):
-        if role != review_role(int(number)):
-            continue
-        tty = run("tmux", "display-message", "-p", "-t", pane, "#{pane_tty}")
-        # Send the keys only to delta, not to a shell or Claude.
-        if not re.search(r"^\S*delta tui -k RR$", run("ps", "-o", "command=", "-t", tty), re.MULTILINE):
-            sys.exit(f"The walkthrough of PR #{number} is not open.")
-        run("tmux", "send-keys", "-t", pane, "g", "g", "/")
-        run("tmux", "send-keys", "-t", pane, "-l", rf"\[{int(step)}/\d+\]")
-        run("tmux", "send-keys", "-t", pane, "Enter", "Right")
+def jump(block: str, step: int) -> None:
+    session = find_session()
+    if session is None or block not in dict(list_panes(session)):
+        sys.exit("This pane is not in the PR review session.")
+    # Send the keys only to delta, not to a shell or Claude.
+    if not re.search(r"^\S*delta tui -k RR$", running_commands(session, block), re.MULTILINE):
+        sys.exit("This pane does not show a walkthrough.")
+
+    def send(text: str) -> None:
+        run("rex", "send", "-s", session, "-b", block, text)
+
+    def step_view() -> str:
+        """Return the part of the screen that shows the step."""
+        view = run("rex", "capture", "-s", session, "-b", block)
+        match = re.search(rf"^.*[▸▾] \[{step}/\d+\](.|\n)*?(?=\n.*[▸▾] \[\d+/\d+\]|\Z)", view, re.MULTILINE)
+        return match[0] if match else ""
+
+    height = len(run("rex", "capture", "-s", session, "-b", block).splitlines())
+    for _ in range(3):
+        send(f"gg/\\[{step}/\\d+\\]")
+        send("\r")
+        send("\x1b[C")
         # The search leaves the step at the bottom of the pane, so scroll half a pane.
-        height = int(run("tmux", "display-message", "-p", "-t", pane, "#{pane_height}"))
-        run("tmux", "send-keys", "-t", pane, "-N", str(height // 2), "C-e")
+        send("\x05" * (height // 2))
         time.sleep(0.5)
         # Unfold the step's file that has the comment. Without this check, the search could leave the step.
-        view = run("tmux", "capture-pane", "-p", "-t", pane)
-        shown = re.split(r"[▸▾] \[(\d+)/\d+\]", view)
-        sections = dict(zip(shown[1::2], shown[2::2]))
-        if re.search(COMMENT_COUNT, sections.get(str(int(step)), "")):
-            run("tmux", "send-keys", "-t", pane, "/")
-            run("tmux", "send-keys", "-t", pane, "-l", COMMENT_COUNT)
-            run("tmux", "send-keys", "-t", pane, "Enter", "Right")
+        if re.search(COMMENT_COUNT, step_view()):
+            send(f"/{COMMENT_COUNT}")
+            send("\r")
+            send("\x1b[C")
+        # Delta can move the cursor away about a second after a search, so check that it stayed.
+        time.sleep(1.2)
+        if "▌" in step_view():
+            return
+    sys.exit(f"Could not go to step {step}.")
 
 
 def review(number: int) -> None:
-    claim_pane(review_role(number))
+    session, block = ensure_session(), os.environ["REX_BLOCK"]
+    if any(n == number and state != DONE_LABEL and other != block for other, n, state in review_panes(session)):
+        sys.exit(f"The review of PR #{number} is already open in another pane.")
+    state = READY_LABEL if has_state(number, "ready") else REVIEWING_LABEL
+    set_label(session, block, f"{state}: #{number}")
     idle = state_dir(number) / "idle"
     if state_dir(number).is_dir() and not has_state(number, "ready"):
         idle.unlink(missing_ok=True)
@@ -533,7 +624,9 @@ def review(number: int) -> None:
         if state_dir(number).is_dir() and not has_state(number, "ready"):
             idle.touch()
             sys.exit(f"The review is not finished. To start it again, run: {SCRIPT} review {number}")
-    subprocess.run([DELTA, "tui", "-k", "RR"], cwd=pr_worktree(number))
+    # Replace this process, because Rex reopens a program after a restart only if a shell started it.
+    os.chdir(pr_worktree(number))
+    os.execv(DELTA, [str(DELTA), "tui", "-k", "RR"])
 
 
 def ready(number: int) -> None:
@@ -569,7 +662,7 @@ def next_review() -> None:
 
 
 def listen(number: int) -> None:
-    command = [DELTA, "tui", "threads", "listen", "--agent", "claude", "--agent-session", os.environ["TMUX_PANE"]]
+    command = [DELTA, "tui", "threads", "listen", "--agent", "claude", "--agent-session", os.environ["REX_BLOCK"]]
     process = subprocess.Popen(command, cwd=pr_worktree(number))
     while process.poll() is None:
         if not state_dir(number).is_dir():
@@ -588,8 +681,9 @@ def main() -> None:
         case []:
             menu_bar()
         case ["open"]:
-            ensure_claude_pane()
-            select_review_pane()
+            with pane_lock():
+                ensure_claude_pane()
+                select_review_pane()
             run("wormhole", "open", PROJECT, "--land-in", "terminal")
         case ["session"]:
             session()
@@ -601,8 +695,8 @@ def main() -> None:
             ready(int(number))
         case ["check-gh"]:
             check_gh()
-        case ["jump", link]:
-            jump(link)
+        case ["jump", block, step]:
+            jump(block, int(step))
         case ["listen", number]:
             listen(int(number))
         case _:

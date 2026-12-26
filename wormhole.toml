@@ -1,4 +1,5 @@
 editor = "code"
+terminal = "rex"
 
 search_paths = [
     "/Users/catherine/projects",
